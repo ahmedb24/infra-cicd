@@ -45,6 +45,12 @@ resource "azurerm_subnet_network_security_group_association" "vm" {
   network_security_group_id = azurerm_network_security_group.vm.id
 }
 
-output "vnet_id" { value = azurerm_virtual_network.vnet.id }
-output "subnet_aks_id" { value = azurerm_subnet.aks.id }
-output "subnet_vm_id" { value = azurerm_subnet.vm.id }
+output "vnet_id" {
+  value = azurerm_virtual_network.vnet.id
+}
+output "subnet_aks_id" {
+  value = azurerm_subnet.aks.id
+}
+output "subnet_vm_id" {
+  value = azurerm_subnet.vm.id
+}
