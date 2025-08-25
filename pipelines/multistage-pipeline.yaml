@@ -1,0 +1,120 @@
+trigger:
+  branches:
+    include:
+    - main
+    - staging
+
+variables:
+- group: finserve-secrets
+- name: ACR_NAME
+  value: finserveregistry
+
+stages:
+- stage: Terraform
+  displayName: "Provision Infrastructure"
+  jobs:
+  - job: ValidateAndPlan
+    displayName: "Terraform Validate & Plan"
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: self
+    - task: TerraformInstaller@1
+      inputs:
+        terraformVersion: '1.6.0'
+    - script: |
+        cd terraform/envs/$(Build.SourceBranchName)
+        terraform init -backend-config=backend.tfvars
+        terraform validate
+        terraform plan -out=tfplan
+      displayName: "Terraform Init/Validate/Plan"
+    - script: ./security/scripts/scan-terraform.sh
+      displayName: "Run Checkov Scan"
+
+  - job: Apply
+    displayName: "Terraform Apply"
+    dependsOn: ValidateAndPlan
+    condition: succeeded()
+    steps:
+    - checkout: self
+    - script: |
+        cd terraform/envs/$(Build.SourceBranchName)
+        terraform apply -auto-approve tfplan
+      displayName: "Terraform Apply"
+
+- stage: Build
+  displayName: "Build & Push Container"
+  dependsOn: Terraform
+  jobs:
+  - job: DockerBuild
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: self
+    - script: |
+        docker build -t $(ACR_NAME).azurecr.io/hello:$(Build.BuildId) ./app
+        az acr login --name $(ACR_NAME)
+        docker push $(ACR_NAME).azurecr.io/hello:$(Build.BuildId)
+      displayName: "Build & Push Image"
+    - script: ./security/scripts/scan-images.sh $(ACR_NAME).azurecr.io/hello:$(Build.BuildId)
+      displayName: "Trivy Image Scan"
+
+- stage: Deploy
+  displayName: "Deploy to AKS"
+  dependsOn: Build
+  jobs:
+  - deployment: DeployToAKS
+    environment: 'staging'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+          - task: AzureKeyVault@2
+            inputs:
+              azureSubscription: 'finserve-aks-service-conn'
+              KeyVaultName: 'finserve-kv'
+              SecretsFilter: '*'
+              RunAsPreJob: true
+          - task: HelmDeploy@0
+            inputs:
+              connectionType: 'Azure Resource Manager'
+              azureSubscription: 'finserve-aks-service-conn'
+              azureResourceGroup: 'finserve-$(Build.SourceBranchName)-rg'
+              kubernetesCluster: 'finserve-$(Build.SourceBranchName)-aks'
+              namespace: 'default'
+              command: 'upgrade'
+              chartType: 'FilePath'
+              chartPath: 'k8s/helm-chart'
+              releaseName: 'hello-nginx'
+              overrideValues: |
+                image.repository=$(ACR_NAME).azurecr.io/hello
+                image.tag=$(Build.BuildId)
+                db.password=$(db-password)
+          - bash: |
+              set -euo pipefail
+              kubectl -n default run smoke --rm -i --restart=Never \
+              --image=curlimages/curl -- sh -c 'curl -fsS http://hello-svc:80/ | grep -qi finserve'
+            displayName: Smoke test App
+          - bash: |
+              echo "Rolling back prod..."
+              helm rollback hello-nginx 0 || true
+            displayName: Rollback on failure
+            condition: failed()
+
+- stage: PatchVM
+  displayName: "Patch Linux VM"
+  dependsOn: Deploy
+  jobs:
+  - job: PatchLinuxVM
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: self
+    - task: AzureCLI@2
+      inputs:
+        azureSubscription: 'finserve-aks-service-conn'
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          ./security/scripts/patch-vm.sh finserve-vm

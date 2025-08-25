@@ -1,8 +1,8 @@
 #!/bin/bash
-VM_NAME="finserve-legacy"
+VM_NAME=$1
 RESOURCE_GROUP="finserve-rg"
 
-echo "🔧 Running updates on VM $VM_NAME..."
+echo "Running updates on VM $VM_NAME..."
 az vm run-command invoke \
   --resource-group $RESOURCE_GROUP \
   --name $VM_NAME \
