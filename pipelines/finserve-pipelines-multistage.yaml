@@ -1,0 +1,205 @@
+trigger:
+  branches:
+    include: [ main, release/* ]
+  paths:
+    include: [ infra/*, app/*, helm/*, pipelines/* ]
+  pr:
+    branches:
+      include: [ main ]
+    paths:
+      include: [ infra/*, app/*, helm/*, pipelines/* ]
+
+parameters:
+- name: environment
+  type: string
+  default: staging
+  values: [ staging, production ]
+variables:
+  ACR_NAME: '' # e.g., finservestagingacr (from tf output)
+  ACR_LOGIN_SERVER: '' # e.g., finservestagingacr.azurecr.io
+  IMAGE_NAME: 'finserve/hello'
+  IMAGE_TAG: '$(Build.BuildId)'
+  HELM_RELEASE: 'hello'
+  HELM_NAMESPACE: 'app'
+  AKS_RG: 'finserve-$(parameters.environment)-rg'
+  AKS_NAME: 'finserve-$(parameters.environment)-aks'
+  TF_ENV_PATH: 'infra/envs/$(parameters.environment)'
+stages:
+- stage: tf_plan
+  displayName: "Terraform Plan ($(parameters.environment))"
+  jobs:
+  - job: plan
+    pool: { vmImage: 'ubuntu-latest' }
+    steps:
+    - task: TerraformInstaller@1
+      inputs: { terraformVersion: '1.7.0' }
+    - task: AzureCLI@2
+      displayName: Terraform init + plan
+      inputs:
+      azureSubscription: 'svcconn-finserve'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        cd $(TF_ENV_PATH)
+        terraform init \
+          -backend-config="resource_group_name=$(TF_BACKEND_RG)" \
+          -backend-config="storage_account_name=$(TF_BACKEND_STORAGE)" \
+          -backend-config="container_name=$(TF_BACKEND_CONTAINER)" \
+          -backend-config="key=$(parameters.environment).terraform.tfstate"
+        terraform fmt -recursive
+        terraform validate
+        terraform plan -out=tfplan -var-file=terraform.tfvars
+        terraform show -no-color tfplan > plan.txt
+    - publish: $(TF_ENV_PATH)/plan.txt
+      artifact: tfplan-$(parameters.environment)
+
+- stage: tf_apply
+  displayName: "Terraform Apply ($(parameters.environment))"
+  dependsOn: tf_plan
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: apply
+    pool: { vmImage: 'ubuntu-latest' }
+    steps:
+    - task: ManualValidation@0
+      displayName: Approve Terraform Apply
+      inputs:
+      instructions: 'Review tfplan artifact and approve to apply.'
+      onTimeout: 'reject'
+      timeout: '1440'
+    - task: TerraformInstaller@1
+      inputs: { terraformVersion: '1.7.0' }
+    - task: AzureCLI@2
+      displayName: Terraform apply
+      inputs:
+      azureSubscription: 'svcconn-finserve'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        cd $(TF_ENV_PATH)
+        terraform init \
+        -backend-config="resource_group_name=$(TF_BACKEND_RG)" \
+        -backend-config="storage_account_name=$(TF_BACKEND_STORAGE)" \
+        -backend-config="container_name=$(TF_BACKEND_CONTAINER)" \
+        -backend-config="key=$(parameters.environment).terraform.tfstate"
+        terraform apply -auto-approve -var-file=terraform.tfvars
+
+- stage: build_image
+  displayName: "Build & Push Image"
+  dependsOn: [ tf_apply ]
+  condition: succeeded()
+  jobs:
+  - job: docker
+    pool: { vmImage: 'ubuntu-latest' }
+    steps:
+    - task: Docker@2
+      displayName: Login to ACR
+      inputs:
+        command: 'login'
+        containerRegistry: 'svcconn-acr'
+    - task: Docker@2
+      displayName: Build
+      inputs:
+        command: 'build'
+        Dockerfile: 'app/Dockerfile'
+        repository: '$(IMAGE_NAME)'
+        tags: '$(IMAGE_TAG)'
+        buildContext: 'app'
+    - task: Docker@2
+      displayName: Push
+      inputs:
+        command: 'push'
+        repository: '$(IMAGE_NAME)'
+        tags: '$(IMAGE_TAG)'
+    - bash: |
+        echo "##vso[task.setvariable variable=FULL_IMAGE]$(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(IMAGE_TAG)"
+      displayName: Compose full image name
+
+- stage: deploy_staging
+  displayName: "Deploy to Staging"
+  dependsOn: build_image
+  condition: and(succeeded(), eq('${{ parameters.environment }}', 'staging'))
+  jobs:
+  - job: helm_deploy
+    pool: { vmImage: 'ubuntu-latest' }
+    steps:
+    - task: HelmInstaller@1
+      inputs: { helmVersionToInstall: '3.13.0' }
+    - task: AzureCLI@2
+      displayName: AKS kubeconfig
+      inputs:
+        azureSubscription: 'svcconn-finserve'
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+          az aks get-credentials -g $(AKS_RG) -n $(AKS_NAME) --overwriteexisting
+    - bash: |
+        set -euo pipefail
+        HELM_IMAGE=$(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(IMAGE_TAG)
+        helm upgrade --install $(HELM_RELEASE) ./helm/hello \
+        --namespace $(HELM_NAMESPACE) \
+        --create-namespace \
+        --set image.repository=$(ACR_LOGIN_SERVER)/$(IMAGE_NAME) \
+        --set image.tag=$(IMAGE_TAG)
+        kubectl rollout status deploy/hello -n $(HELM_NAMESPACE) --timeout=120s
+      displayName: Helm upgrade --install
+    - bash: |
+        set -euo pipefail
+        # In-cluster smoke test
+        kubectl -n $(HELM_NAMESPACE) run smoke --rm -i --restart=Never \
+          --image=curlimages/curl -- sh -c 'curl -fsS http://hello-svc:80/ | grep -qi finserve'
+      displayName: Smoke test (ClusterIP)
+    - bash: |
+        echo "Deployed image: $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(IMAGE_TAG)"
+      displayName: Note deployed image
+    - bash: |
+        echo "Rolling back..."
+        helm rollback $(HELM_RELEASE) 0 || true
+      displayName: Rollback on failure
+      condition: failed()
+
+- stage: deploy_production
+  displayName: "Deploy to Production"
+  dependsOn: [ build_image, deploy_staging ]
+  condition: and(succeeded(), eq('${{ parameters.environment }}','production'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: prod
+    displayName: Prod rollout
+    environment: 'prod'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: HelmInstaller@1
+            inputs: { helmVersionToInstall: '3.13.0' }
+          - task: AzureCLI@2
+            displayName: AKS kubeconfig
+            inputs:
+              azureSubscription: 'svcconn-finserve'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az aks get-credentials -g $(AKS_RG) -n $(AKS_NAME) -- overwrite-existing
+          - bash: |
+              set -euo pipefail
+              helm upgrade --install $(HELM_RELEASE) ./helm/hello \
+              --namespace $(HELM_NAMESPACE) \
+              --create-namespace \
+              --set image.repository=$(ACR_LOGIN_SERVER)/$(IMAGE_NAME) \
+              --set image.tag=$(IMAGE_TAG)
+              kubectl rollout status deploy/hello -n $(HELM_NAMESPACE) -- timeout=180s
+            displayName: Helm upgrade --install (prod)
+          - bash: |
+              set -euo pipefail
+              kubectl -n $(HELM_NAMESPACE) run smoke --rm -i --restart=Never \
+              --image=curlimages/curl -- sh -c 'curl -fsS http://hello-svc:80/ | grep -qi finserve'
+            displayName: Smoke test (prod)
+          - bash: |
+              echo "Rolling back prod..."
+              helm rollback $(HELM_RELEASE) 0 || true
+            displayName: Rollback on failure
+            condition: failed()
